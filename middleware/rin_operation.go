@@ -84,8 +84,13 @@ type rinReceiptWriter struct {
 	limit    int
 }
 
-func (w *rinReceiptWriter) Header() http.Header  { return w.header }
-func (w *rinReceiptWriter) WriteHeader(code int) { w.status = code }
+func (w *rinReceiptWriter) Header() http.Header { return w.header }
+func (w *rinReceiptWriter) WriteHeader(code int) {
+	// Gin renders SSE with -1 to preserve the current HTTP status.
+	if code > 0 {
+		w.status = code
+	}
+}
 func (w *rinReceiptWriter) WriteHeaderNow() {
 	if w.status == 0 {
 		w.status = http.StatusOK
@@ -246,9 +251,17 @@ func validRinAgentRequest(body []byte, fields map[string]any) bool {
 
 func validRinAgentBudgetRequest(body []byte, fields map[string]any, budget rinBudget) bool {
 	var request rinOperationRequest
+	keys := []string{"model", "messages", "tools", "tool_choice", "stream", "max_tokens", "temperature", "thinking"}
+	if fields["stream"] == true {
+		opts, ok := fields["stream_options"].(map[string]any)
+		if budget.profile != "rin-agent/v2" || !ok || len(opts) != 1 || opts["include_usage"] != true {
+			return false
+		}
+		keys = append(keys, "stream_options")
+	}
 	if common.Unmarshal(body, &request) != nil ||
-		!rinExactFields(fields, "model", "messages", "tools", "tool_choice", "stream", "max_tokens", "temperature", "thinking") ||
-		request.Model != "deepseek-flash" || request.ToolChoice != "auto" || request.Stream ||
+		!rinExactFields(fields, keys...) ||
+		request.Model != "deepseek-flash" || request.ToolChoice != "auto" ||
 		request.MaxTokens < 1 || request.MaxTokens > budget.outputTokens ||
 		request.Temperature < 0 || request.Temperature > 2 ||
 		request.Thinking.Type != "disabled" || len(request.Messages) == 0 || len(request.Messages) > budget.messages ||
@@ -464,7 +477,11 @@ func RinOperationReceipt() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "rin request is too large"})
 			return
 		}
-		if !validRinBudgetRequest(body, budget) {
+		var flags struct {
+			Stream bool `json:"stream"`
+		}
+		if !validRinBudgetRequest(body, budget) || common.Unmarshal(body, &flags) != nil ||
+			(flags.Stream && c.GetHeader("Accept") != "application/x-ndjson") {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "rin chat request is invalid"})
 			return
 		}
@@ -488,9 +505,25 @@ func RinOperationReceipt() gin.HandlerFunc {
 		original := c.Writer
 		captured := &rinReceiptWriter{ResponseWriter: original, header: original.Header().Clone(), limit: budget.responseBytes}
 		c.Request.Header.Del(rinBudgetProfileHeader)
+		var stream *rinStream
+		if flags.Stream {
+			stream = &rinStream{writer: original}
+			c.Set("rin_agent_stream", stream)
+			c.Request.Header.Set("Accept", "text/event-stream")
+		}
 		c.Writer = captured
 		c.Next()
 		c.Writer = original
+		if stream != nil && strings.HasPrefix(strings.ToLower(captured.header.Get("Content-Type")), "text/event-stream") {
+			data := stream.response(budget.responseBytes)
+			if len(data) == 0 || captured.Status() != http.StatusOK {
+				stream.deliver(original, http.StatusServiceUnavailable, []byte(`{"error":"rin operation receipt is unavailable"}`))
+				return
+			}
+			captured.tooLarge = false
+			captured.body = *bytes.NewBuffer(data)
+			captured.header.Set("Content-Type", "application/json")
+		}
 		if captured.tooLarge || captured.body.Len() == 0 ||
 			strings.HasPrefix(strings.ToLower(strings.TrimSpace(captured.header.Get("Content-Type"))), "text/event-stream") {
 			c.Data(http.StatusServiceUnavailable, "application/json", []byte(`{"error":"rin operation receipt is unavailable"}`))
@@ -507,6 +540,10 @@ func RinOperationReceipt() gin.HandlerFunc {
 		}
 		if err := model.CompleteRinOperation(model.DB, operation.ID, status, captured.Status(), ciphertext); err != nil {
 			c.Data(http.StatusServiceUnavailable, "application/json", []byte(`{"error":"rin operation receipt is unavailable"}`))
+			return
+		}
+		if stream != nil && captured.Status() == http.StatusOK {
+			stream.deliver(original, http.StatusOK, captured.body.Bytes())
 			return
 		}
 		for name, values := range captured.header {
