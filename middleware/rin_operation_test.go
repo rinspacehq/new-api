@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,7 +14,11 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -523,4 +528,91 @@ func TestRinBudgetProfilesBindReplayAndRemainServiceScoped(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, send("reader-message", "reader-learning/v1", body(2, strings.Repeat("x", (1<<20)+1), 32768), false, false).Code)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, send("reader-bytes", "reader-learning/v1", strings.Repeat(" ", (8<<20)+1), false, false).Code)
 	assert.Equal(t, before, calls, "invalid scopes/limits must not invoke the provider")
+}
+
+func TestRinOperationReceiptStreamOnlyReleasesToolsAfterDurableUsage(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:rin-stream?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.RinOperation{}))
+	pool, err := db.DB()
+	require.NoError(t, err)
+	previous := model.DB
+	model.DB = db
+	t.Cleanup(func() { model.DB = previous; _ = pool.Close() })
+	t.Setenv("RINSPACE_RIN_TOKEN_ID", "91")
+	t.Setenv("RINSPACE_RIN_RECEIPT_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32)))
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("token_id", 91); c.Next() })
+	engine.Use(RinTokenScope(), RinOperationReceipt())
+	calls := 0
+	engine.POST("/v1/chat/completions", func(c *gin.Context) {
+		calls++
+		if c.GetHeader(rinOperationHeader) == "ok" {
+			c.MustGet("rin_agent_stream").(*rinStream).BeginRinUpstream()
+			originalTimeout := constant.StreamingTimeout
+			constant.StreamingTimeout = 10
+			defer func() { constant.StreamingTimeout = originalTimeout }()
+			events := strings.Join([]string{
+				`data: {"id":"original","model":"deepseek-flash","choices":[{"delta":{"content":"检查","reasoning_content":"hidden"}}]}`,
+				`data: {"id":"original","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"read_project_files","arguments":"{"}}]}}]}`,
+				`data: {"id":"original","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}`,
+				`data: {"id":"original","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7,"total_tokens":17,"prompt_cache_hit_tokens":4}}`,
+				"data: [DONE]", "",
+			}, "\n\n")
+			info := &relaycommon.RelayInfo{
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "deepseek-flash"},
+				RelayFormat: types.RelayFormatOpenAI, ShouldIncludeUsage: true,
+			}
+			_, failure := openai.OaiStreamHandler(c, info, &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(events))})
+			require.Nil(t, failure)
+			stream := c.MustGet("rin_agent_stream").(*rinStream)
+			require.True(t, stream.complete, "terminal upstream usage")
+			require.False(t, stream.invalid, "invalid chunk")
+			require.NotNil(t, stream.usage)
+			require.Equal(t, "tool_calls", stream.finish)
+			require.Equal(t, http.StatusOK, c.Writer.Status())
+			return
+		}
+		s := c.MustGet("rin_agent_stream").(*rinStream)
+		c.Header("Content-Type", "text/event-stream")
+		s.ObserveRinChunk(`{"id":"original","model":"deepseek-flash","choices":[{"delta":{"content":"检查","reasoning_content":"hidden"}}]}`)
+		s.ObserveRinChunk(`{"id":"original","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"read_project_files","arguments":"{"}}]}}]}`)
+		s.ObserveRinChunk(`{"id":"original","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}`)
+		if c.GetHeader(rinOperationHeader) == "interrupted" {
+			return
+		}
+		s.ObserveRinChunk(`{"id":"original","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7,"prompt_cache_hit_tokens":4}}`)
+		s.FinishRinStream(true)
+	})
+	body := `{"model":"deepseek-flash","messages":[{"role":"system","content":"Answer."},{"role":"user","content":"Read."}],"tools":[{"type":"function","function":{"name":"read_project_files","description":"Read files.","parameters":{"type":"object","properties":{}}}}],"tool_choice":"auto","stream":true,"stream_options":{"include_usage":true},"max_tokens":16,"temperature":0.2,"thinking":{"type":"disabled"}}`
+	send := func(key, profile, data string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(data))
+		r.Header.Set("Accept", "application/x-ndjson")
+		r.Header.Set(rinOperationHeader, key)
+		r.Header.Set(rinBudgetProfileHeader, profile)
+		res := httptest.NewRecorder()
+		engine.ServeHTTP(res, r)
+		return res
+	}
+	const agent = "rin-agent/v2"
+	require.Equal(t, http.StatusBadRequest, send("reader", "reader-learning/v1", body).Code)
+	require.Equal(t, http.StatusBadRequest, send("usage", agent, strings.Replace(body, `"include_usage":true`, `"include_usage":false`, 1)).Code)
+	one := send("ok", agent, body)
+	require.Equal(t, http.StatusOK, one.Code)
+	require.NotEmpty(t, one.Result().Trailer.Get("X-Rin-Upstream-Ms"))
+	records := strings.Split(strings.TrimSpace(one.Body.String()), "\n")
+	require.Len(t, records, 2)
+	assert.JSONEq(t, `{"seq":1,"text":"检查"}`, records[0])
+	assert.NotContains(t, one.Body.String(), "hidden")
+	assert.Contains(t, records[1], `"arguments":"{}"`)
+	replayed := send("ok", agent, body)
+	require.Equal(t, "completed", replayed.Header().Get(rinOperationStatusHeader))
+	assert.Contains(t, replayed.Body.String(), `"completion_tokens":7`)
+	assert.NotContains(t, replayed.Body.String(), "hidden")
+	assert.Equal(t, 1, calls)
+	incomplete := send("interrupted", agent, body)
+	assert.NotContains(t, incomplete.Body.String(), "tool_calls")
+	assert.Contains(t, incomplete.Body.String(), "receipt_pending")
+	assert.Equal(t, http.StatusAccepted, send("interrupted", agent, body).Code)
+	assert.Equal(t, 2, calls)
 }
